@@ -55,7 +55,7 @@ public sealed class SttOptions
 public sealed class LlmOptions
 {
     /// <summary>Primary: shared devin-openai gateway (devin acp) URL.</summary>
-    public string BridgeUrl { get; set; } = "http://127.0.0.1:8465";
+    public string BridgeUrl { get; set; } = "http://127.0.0.1:8467";
 
     /// <summary>Bearer key for the devin-openai gateway — env only.</summary>
     public string BridgeApiKey { get; set; } = "";
