@@ -196,6 +196,40 @@ public class JobRetryTests
         {
             throw new NotImplementedException();
         }
+
+        public Task<(TranscriptionJob Job, bool Created)> GetOrAddUrlJobAsync(TranscriptionJob job, CancellationToken ct = default)
+        {
+            var owner = Jobs.Values.FirstOrDefault(j =>
+                j.SourceUrl == job.SourceUrl && j.Id != job.Id &&
+                j.Status is not (JobStatus.Failed or JobStatus.Cancelled));
+            if (owner is not null)
+            {
+                return Task.FromResult((owner, false));
+            }
+            Jobs[job.Id] = job;
+            return Task.FromResult((job, true));
+        }
+
+        public Task<TranscriptionJob?> FindDoneByContentHashAsync(string contentHash, Guid excludeId, CancellationToken ct = default)
+        {
+            var match = Jobs.Values.FirstOrDefault(j =>
+                j.Status == JobStatus.Done && j.ContentHash == contentHash && j.Id != excludeId);
+            return Task.FromResult(match);
+        }
+
+        public Task<int> CountByObjectNameAsync(string objectName, Guid excludeId, CancellationToken ct = default)
+        {
+            var count = Jobs.Values.Count(j => j.ObjectName == objectName && j.Id != excludeId);
+            return Task.FromResult(count);
+        }
+
+        public Task<TranscriptionJob?> FindUrlOwnerAsync(string sourceUrl, Guid excludeId, CancellationToken ct = default)
+        {
+            var owner = Jobs.Values.FirstOrDefault(j =>
+                j.SourceUrl == sourceUrl && j.Id != excludeId &&
+                j.Status is not (JobStatus.Failed or JobStatus.Cancelled));
+            return Task.FromResult(owner);
+        }
     }
 
     private sealed class FakeQueue : IJobQueue

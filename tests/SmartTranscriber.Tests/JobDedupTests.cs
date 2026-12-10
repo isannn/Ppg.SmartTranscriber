@@ -39,7 +39,7 @@ public class JobDedupTests
             [typeof(IMediaFetcher)] = _fetcher,
             [typeof(IWebhookNotifier)] = _hooks
         });
-        _svc = new JobService(_jobs, _store, _queue, scopes, _segs, _hooks, NullLogger<JobService>.Instance);
+        _svc = new JobService(_jobs, _store, _queue, scopes, _segs, _hooks, new JobCancellationRegistry(), NullLogger<JobService>.Instance);
     }
 
     [Test]
@@ -182,7 +182,7 @@ public class JobDedupTests
 
         Assert.Multiple(() =>
         {
-            Assert.That(retried, Is.True);
+            Assert.That(retried, Is.EqualTo(RetryOutcome.Queued));
             Assert.That(failed.SourceUrl, Is.Null);
             Assert.That(failed.Status, Is.EqualTo(JobStatus.Pending));
         });
