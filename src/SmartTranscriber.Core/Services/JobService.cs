@@ -14,6 +14,7 @@ public sealed class JobService(
     IServiceScopeFactory services,
     ISegmentRepository segments,
     IWebhookNotifier webhooks,
+    JobCancellationRegistry cancellation,
     ILogger<JobService> logger) : IJobService
 {
     public async Task<JobDto> CreateJobAsync(string fileName, Stream content, string contentType, string? callbackUrl = null, string? hotwords = null, int priority = 0, CancellationToken ct = default)
@@ -197,7 +198,7 @@ public sealed class JobService(
         var job = new TranscriptionJob
         {
             Id = Guid.NewGuid(),
-            ObjectName = $"url/{Guid.NewGuid():N}",
+            ObjectName = $"{TranscriptionJob.UrlObjectPrefix}{Guid.NewGuid():N}",
             OriginalFileName = url,
             Status = JobStatus.Downloading,
             Progress = 2,
@@ -242,6 +243,7 @@ public sealed class JobService(
     /// <summary>Background: fetch media, upload to S3, mark Pending+enqueue or Failed.</summary>
     private async Task IngestUrlAsync(Guid jobId, string url)
     {
+        var jobCts = cancellation.Register(jobId);
         try
         {
             using var scope = services.CreateScope();
@@ -250,12 +252,12 @@ public sealed class JobService(
             var fetcher = scope.ServiceProvider.GetRequiredService<IMediaFetcher>();
             var jobQueue = scope.ServiceProvider.GetRequiredService<IJobQueue>();
 
-            var job = await repo.GetByIdAsync(jobId) ?? throw new InvalidOperationException("job gone");
+            var job = await repo.GetByIdAsync(jobId, jobCts.Token) ?? throw new InvalidOperationException("job gone");
             var dir = Path.Combine(Path.GetTempPath(), $"st-yt-{jobId:N}");
             Directory.CreateDirectory(dir);
             try
             {
-                var file = await fetcher.FetchAsync(url, dir);
+                var file = await fetcher.FetchAsync(url, dir, jobCts.Token);
                 job.ContentHash = await HashFileAsync(file);
                 var canonical = await repo.FindDoneByContentHashAsync(job.ContentHash, jobId);
                 if (canonical is not null)
@@ -270,15 +272,15 @@ public sealed class JobService(
                 var objectName = $"{jobId:N}_{SafeName(Path.GetFileName(file))}";
                 await using (var fs = File.OpenRead(file))
                 {
-                    await store.UploadAsync(objectName, fs, "application/octet-stream");
+                    await store.UploadAsync(objectName, fs, "application/octet-stream", jobCts.Token);
                 }
                 // rustfs commits asynchronously — PutObject 200 precedes a statable object;
                 // a Pending job would be claimed and fail StatObject within that window
-                for (var i = 0; i < 20 && !await store.ExistsAsync(objectName); i++)
+                for (var i = 0; i < 20 && !await store.ExistsAsync(objectName, jobCts.Token); i++)
                 {
-                    await Task.Delay(500);
+                    await Task.Delay(500, jobCts.Token);
                 }
-                if (!await store.ExistsAsync(objectName))
+                if (!await store.ExistsAsync(objectName, jobCts.Token))
                 {
                     throw new InvalidOperationException("uploaded object not visible in storage");
                 }
@@ -286,13 +288,19 @@ public sealed class JobService(
                 job.OriginalFileName = Path.GetFileName(file);
                 job.Status = JobStatus.Pending;
                 job.Progress = 5;
-                await repo.UpdateAsync(job);
-                await jobQueue.EnqueueAsync(jobId);
+                await repo.UpdateAsync(job, jobCts.Token);
+                await jobQueue.EnqueueAsync(jobId, jobCts.Token);
             }
             finally
             {
                 try { Directory.Delete(dir, recursive: true); } catch { /* best effort */ }
             }
+        }
+        catch (OperationCanceledException) when (jobCts.IsCancellationRequested)
+        {
+            // cancelled via the API — the row is already Cancelled and
+            // every write used the cancelled token, so nothing landed
+            logger.LogInformation("URL ingest cancelled for job {JobId}", jobId);
         }
         catch (Exception ex)
         {
@@ -315,6 +323,10 @@ public sealed class JobService(
             {
                 logger.LogError(inner, "failed to mark URL-ingest job {JobId} as Failed", jobId);
             }
+        }
+        finally
+        {
+            cancellation.Remove(jobId);
         }
     }
 
@@ -376,8 +388,15 @@ public sealed class JobService(
                         results.Add((id, await DeleteJobAsync(id, deleteFile: true, ct), "deleted"));
                         break;
                     case "retry":
-                        var retried = await RetryJobAsync(id, ct);
-                        results.Add((id, retried == true, retried is null ? "not found" : retried == false ? "not Failed" : "queued"));
+                        var outcome = await RetryJobAsync(id, ct);
+                        results.Add((id, outcome is RetryOutcome.Queued or RetryOutcome.Reingesting,
+                            outcome switch
+                            {
+                                RetryOutcome.NotFound => "not found",
+                                RetryOutcome.NotFailed => "not Failed",
+                                RetryOutcome.Reingesting => "reingesting",
+                                _ => "queued"
+                            }));
                         break;
                     default:
                         results.Add((id, false, $"unknown action {action}"));
@@ -416,16 +435,30 @@ public sealed class JobService(
         return new CompareDto(Map(jobA), Map(jobB), rows);
     }
 
-    public async Task<bool?> RetryJobAsync(Guid id, CancellationToken ct = default)
+    public async Task<RetryOutcome> RetryJobAsync(Guid id, CancellationToken ct = default)
     {
         var job = await jobs.GetByIdAsync(id, ct);
         if (job is null)
         {
-            return null;
+            return RetryOutcome.NotFound;
         }
-        if (job.Status != JobStatus.Failed)
+        if (job.Status is not (JobStatus.Failed or JobStatus.Cancelled))
         {
-            return false;
+            return RetryOutcome.NotFailed;
+        }
+        // ingest placeholder — the download never completed, so there is
+        // no media to transcribe; send the job back through URL ingest
+        // instead of letting the pipeline fail on a missing object
+        if (job.ObjectName.StartsWith(TranscriptionJob.UrlObjectPrefix, StringComparison.Ordinal))
+        {
+            var url = job.OriginalFileName;
+            job.Status = JobStatus.Downloading;
+            job.Progress = 2;
+            job.ErrorMessage = null;
+            job.CompletedAt = null;
+            await jobs.UpdateAsync(job, ct);
+            _ = Task.Run(() => IngestUrlAsync(job.Id, url));
+            return RetryOutcome.Reingesting;
         }
         // A resubmission may have re-claimed this URL while the job sat
         // Failed — the unique index only admits one live owner.
@@ -439,6 +472,27 @@ public sealed class JobService(
         job.CompletedAt = null;
         await jobs.UpdateAsync(job, ct);
         await queue.EnqueueAsync(id, ct);
+        return RetryOutcome.Queued;
+    }
+
+    /// <summary>Marks a live job Cancelled and signals in-flight work to stop.</summary>
+    public async Task<bool?> CancelJobAsync(Guid id, CancellationToken ct = default)
+    {
+        var job = await jobs.GetByIdAsync(id, ct);
+        if (job is null)
+        {
+            return null;
+        }
+        if (job.Status is JobStatus.Done or JobStatus.Failed or JobStatus.Cancelled)
+        {
+            return false;
+        }
+        job.Status = JobStatus.Cancelled;
+        job.CompletedAt = DateTime.UtcNow;
+        await jobs.UpdateAsync(job, ct);
+        cancellation.TryCancel(id);
+        await webhooks.NotifyJobFinishedAsync(job, ct);
+        logger.LogInformation("Job {JobId} cancelled", id);
         return true;
     }
 
